@@ -15,7 +15,7 @@ import {
   UploaderId,
   UploaderStore,
 } from "./ingest.ts";
-import { Identity, Owner, TraceStore } from "./traces.ts";
+import { EventId, Identity, Owner, TraceStore } from "./traces.ts";
 
 const claudeToolUse = {
   type: "assistant",
@@ -202,7 +202,11 @@ test("a subagent stream's entries are qualified by their session", async () => {
       const entries = [{ offset: 0, raw: { type: "ai-title" } }];
       yield* ingestBatch(`Bearer ${token}`, Effect.succeed(batchOf("session-1", entries)));
       yield* ingestBatch(`Bearer ${token}`, Effect.succeed(batchOf("agent-a1", entries)));
-      const traces = yield* (yield* TraceStore).unindexed(10, 1_000_000);
+      const traces = yield* (yield* TraceStore).get(owner, [
+        EventId.make("claude-code:session-1/agent-a1:@0"),
+        EventId.make("claude-code:session-1:@0"),
+        EventId.make("claude-code:agent-a1:@0"),
+      ]);
       return traces.map((trace) => String(trace.id)).sort();
     }).pipe(Effect.provide(layer)),
   );
@@ -226,7 +230,10 @@ test("a batch over the total byte cap is rejected before anything is stored", as
           ),
         ),
       );
-      const stored = yield* (yield* TraceStore).unindexed(10, 100_000_000);
+      const stored = yield* (yield* TraceStore).get(
+        owner,
+        Array.from({ length: 9 }, (_, n) => EventId.make(`claude-code:session-1:@${n}`)),
+      );
       return { result, stored: stored.length };
     }).pipe(Effect.provide(layer)),
   );

@@ -8,11 +8,9 @@ import * as Option from "effect/Option";
 import { InstallAddress } from "../../install/guide.ts";
 import { AppInfo } from "../../service.ts";
 import { apiRoutes, traceRequest } from "../../api.ts";
-import { indexPendingTraces } from "../../traces.ts";
 import { recordPendingUsage, refreshUsageStats, Showcase, TimeZone } from "../../usage.ts";
 import { sessions, uploaders } from "./ingest.ts";
 import { apiRoutes as accessRoutes } from "./domain.ts";
-import { ContentSearch, contentIndex } from "./search.ts";
 import { Database, identity, singleOwner, storage } from "./traces.ts";
 import { usage } from "./usage.ts";
 
@@ -87,8 +85,6 @@ export default class Api extends Cloudflare.Worker<Api>()(
   },
   Effect.gen(function* () {
     const db = yield* Cloudflare.D1.QueryDatabase(yield* Database);
-    // AI Search has no local emulation: `alchemy dev` creates a real instance and proxies to it.
-    const contents = yield* Cloudflare.AI.QuerySearch(yield* ContentSearch);
     const runtime = yield* Alchemy.RuntimeContext;
     const context = yield* Cloudflare.WorkerExecutionContext;
     const url = yield* Cloudflare.Worker.URL;
@@ -108,7 +104,6 @@ export default class Api extends Cloudflare.Worker<Api>()(
       usage(d1),
       uploaders(d1),
       sessions(d1),
-      contentIndex(contents.raw.pipe(withRuntime)),
       identity(context.access.pipe(withRuntime)),
       Layer.succeed(InstallAddress, {
         apiUrl: publicUrl ? Effect.succeed(publicUrl) : url.pipe(withRuntime),
@@ -117,31 +112,18 @@ export default class Api extends Cloudflare.Worker<Api>()(
       AppInfo.layer("Traces"),
       Layer.succeed(Showcase, { owner: singleOwner, timeZone }),
     );
-    // Two independent sweeps; one failing doesn't stop the other.
-    // The content index sweep backfills traces stored before content search existed
-    // and retries failed uploads. The usage sweep projects LLM usage from new traces.
+    // The usage sweep projects LLM usage from new traces. Refreshing right after the
+    // sweep picks up what it just recorded.
     yield* Cloudflare.Workers.cron("* * * * *", () =>
-      Effect.all(
-        [
-          indexPendingTraces().pipe(
-            Effect.catch((error) =>
-              Effect.logError("Content index sweep failed", error.cause).pipe(
-                Effect.annotateLogs({ "traces.operation": error.operation }),
-              ),
-            ),
+      recordPendingUsage().pipe(
+        Effect.andThen(refreshUsageStats()),
+        Effect.catch((error) =>
+          Effect.logError("Usage sweep or stats refresh failed", error.cause).pipe(
+            Effect.annotateLogs({ "traces.operation": error.operation }),
           ),
-          // Refreshing right after the sweep picks up what it just recorded.
-          recordPendingUsage().pipe(
-            Effect.andThen(refreshUsageStats()),
-            Effect.catch((error) =>
-              Effect.logError("Usage sweep or stats refresh failed", error.cause).pipe(
-                Effect.annotateLogs({ "traces.operation": error.operation }),
-              ),
-            ),
-          ),
-        ],
-        { concurrency: "unbounded", discard: true },
-      ).pipe(Effect.provide(services)),
+        ),
+        Effect.provide(services),
+      ),
     );
     const handler = yield* HttpRouter.toHttpEffect(apiRoutes);
     return {
@@ -151,7 +133,6 @@ export default class Api extends Cloudflare.Worker<Api>()(
     Effect.provide(
       Layer.mergeAll(
         Cloudflare.D1.QueryDatabaseBinding,
-        Cloudflare.AI.QuerySearchBinding,
         Cloudflare.Workers.CronEventSourceLive,
         // Mirrors Effect.fn and Effect.withSpan spans into the Workers trace waterfall.
         Cloudflare.Telemetry(sampling),

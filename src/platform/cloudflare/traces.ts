@@ -17,7 +17,7 @@ import {
 export const Database = Cloudflare.D1.Database("Traces", { migrations: "migrations" });
 
 // Columns of `events` that make up a Trace (migrations/0001_events.sql). `indexed_at`
-// (0002_content_index.sql) is bookkeeping for the content index and never leaves D1.
+// (0002_content_index.sql) belonged to the removed content index and is unused.
 const StoredTrace = Schema.Struct({
   owner: Schema.String,
   id: Schema.String,
@@ -162,49 +162,6 @@ export const storage = (raw: Effect.Effect<D1Statements>) =>
       return ids.flatMap((id) => {
         const trace = byId.get(id);
         return trace ? [trace] : [];
-      });
-    }),
-    // Picks candidates by the partial index, then trims them to the byte budget with a
-    // running total, so large transcript entries can't exhaust the isolate's memory.
-    unindexed: Effect.fn("TraceStore.unindexed")(function* (limit: number, maxBytes: number) {
-      const d1 = yield* raw;
-      const result = yield* Effect.tryPromise({
-        try: () =>
-          d1
-            .prepare(
-              `WITH candidates AS (
-                 SELECT owner, id, occurred_at, length(CAST(raw AS BLOB)) AS size FROM events
-                 WHERE indexed_at IS NULL ORDER BY occurred_at DESC, id DESC LIMIT ?
-               ), budgeted AS (
-                 SELECT owner, id,
-                   SUM(size) OVER (ORDER BY occurred_at DESC, id DESC ROWS UNBOUNDED PRECEDING) AS running,
-                   ROW_NUMBER() OVER (ORDER BY occurred_at DESC, id DESC) AS n
-                 FROM candidates
-               )
-               SELECT ${TRACE_COLUMNS.split(", ")
-                 .map((column) => `e.${column}`)
-                 .join(", ")}
-               FROM budgeted b JOIN events e ON e.owner = b.owner AND e.id = b.id
-               WHERE b.running <= ? OR b.n = 1
-               ORDER BY e.occurred_at DESC, e.id DESC`,
-            )
-            .bind(limit, maxBytes)
-            .all(),
-        catch: (cause) => new TraceStoreError({ operation: "unindexed", cause }),
-      });
-      return yield* decodeSearchResults(result.results);
-    }),
-    markIndexed: Effect.fn("TraceStore.markIndexed")(function* (owner: Owner, id: EventId) {
-      const d1 = yield* raw;
-      yield* Effect.tryPromise({
-        try: () =>
-          d1
-            .prepare(
-              "UPDATE events SET indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE owner = ? AND id = ?",
-            )
-            .bind(owner, id)
-            .run(),
-        catch: (cause) => new TraceStoreError({ operation: "markIndexed", cause }),
       });
     }),
   });

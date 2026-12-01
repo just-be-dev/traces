@@ -36,13 +36,10 @@ import {
   authorize,
   InvalidSearchQuery,
   InvalidTraceEvent,
-  MAX_CONTENT_RESULTS,
   MAX_QUERY_LENGTH,
-  searchTraceContents,
   searchTraces,
   submitTrace,
   TraceEventTooLarge,
-  type TraceIndexError,
   type TraceStoreError,
   type Unauthenticated,
 } from "./traces.ts";
@@ -82,12 +79,6 @@ const logIngestStoreFailure = (error: IngestStoreError) =>
     Effect.annotateLogs({ "traces.operation": error.operation }),
   );
 
-// Search-service causes are binding errors, not queries or document text.
-const logIndexFailure = (error: TraceIndexError) =>
-  Effect.logError("Trace content search failed", error.cause).pipe(
-    Effect.annotateLogs({ "traces.operation": error.operation }),
-  );
-
 const httpFailure = (
   error:
     | Unauthenticated
@@ -95,7 +86,6 @@ const httpFailure = (
     | TraceEventTooLarge
     | InvalidSearchQuery
     | TraceStoreError
-    | TraceIndexError
     | InvalidIngestBatch
     | InvalidClaimCode
     | IngestStoreError
@@ -131,10 +121,6 @@ const httpFailure = (
       return logStoreFailure(error).pipe(
         Effect.as(json({ error: "Trace storage unavailable" }, 503)),
       );
-    case "TraceIndexError":
-      return logIndexFailure(error).pipe(
-        Effect.as(json({ error: "Trace content search unavailable" }, 503)),
-      );
   }
 };
 
@@ -162,15 +148,6 @@ const tools = [
   {
     name: "search_traces",
     description: "Find recent trace events by session ID or tool name.",
-    inputSchema: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "search_trace_contents",
-    description: `Full-text search over trace payloads: prompts, tool inputs, and tool results. Every whitespace-separated term must appear; terms match substrings, case-insensitively, and should be at least 3 characters. Best match first, at most ${MAX_CONTENT_RESULTS}. A new event can take a minute or two to become searchable.`,
     inputSchema: {
       type: "object",
       properties: { query: { type: "string" } },
@@ -267,14 +244,6 @@ const callTool = Effect.fn("Mcp.callTool")(function* (params: unknown) {
         Effect.mapError(() => new InvalidSearchQuery()),
       );
       const traces = yield* searchTraces(args.query);
-      return { content: [{ type: "text", text: JSON.stringify(traces) }] };
-    }
-    case "search_trace_contents": {
-      yield* Effect.annotateCurrentSpan("mcp.tool", call.name);
-      const args = yield* Schema.decodeUnknownEffect(SearchArguments)(call.arguments).pipe(
-        Effect.mapError(() => new InvalidSearchQuery()),
-      );
-      const traces = yield* searchTraceContents(args.query);
       return { content: [{ type: "text", text: JSON.stringify(traces) }] };
     }
     default:
@@ -387,8 +356,6 @@ const mcp = Effect.gen(function* () {
         logIngestStoreFailure(error).pipe(Effect.as(failure(-32603, "Ingest storage unavailable"))),
       TraceStoreError: (error) =>
         logStoreFailure(error).pipe(Effect.as(failure(-32603, "Trace storage unavailable"))),
-      TraceIndexError: (error) =>
-        logIndexFailure(error).pipe(Effect.as(failure(-32603, "Trace content search unavailable"))),
     }),
   );
 });
@@ -503,15 +470,6 @@ export const apiRoutes = Layer.mergeAll(
       const request = yield* HttpServerRequest.HttpServerRequest;
       const query = new URL(request.url, "http://local").searchParams.get("q") ?? "";
       return json({ events: yield* searchTraces(query) });
-    }).pipe(Effect.catch(httpFailure)),
-  ),
-  HttpRouter.add(
-    "GET",
-    "/api/search",
-    Effect.gen(function* () {
-      const request = yield* HttpServerRequest.HttpServerRequest;
-      const query = new URL(request.url, "http://local").searchParams.get("q") ?? "";
-      return json({ events: yield* searchTraceContents(query) });
     }).pipe(Effect.catch(httpFailure)),
   ),
   // Public by design: the showcase owner's aggregate usage, served from a snapshot

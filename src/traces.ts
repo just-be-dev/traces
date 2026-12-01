@@ -36,12 +36,7 @@ export const SearchQuery = Schema.String.check(
 export type SearchQuery = typeof SearchQuery.Type;
 
 export const MAX_SEARCH_RESULTS = 100;
-export const MAX_CONTENT_RESULTS = 20;
 export const MAX_RAW_LENGTH = 64_000;
-/** Traces the scheduled sweep indexes per run, bounded by {@link INDEX_BATCH_BYTES}. */
-export const INDEX_BATCH_SIZE = 100;
-/** Raw JSON the sweep loads per run; transcript entries can be up to 1 MB each. */
-export const INDEX_BATCH_BYTES = 8_000_000;
 
 // Public wire format. Brands are type-level only, so the JSON shape is unchanged.
 export const Submission = Schema.Struct({
@@ -80,12 +75,7 @@ export class InvalidSearchQuery extends Schema.TaggedError<InvalidSearchQuery>()
 ) {}
 
 export class TraceStoreError extends Schema.TaggedError<TraceStoreError>()("TraceStoreError", {
-  operation: Schema.Literals(["insert", "insertMany", "search", "get", "unindexed", "markIndexed"]),
-  cause: Schema.Defect(),
-}) {}
-
-export class TraceIndexError extends Schema.TaggedError<TraceIndexError>()("TraceIndexError", {
-  operation: Schema.Literals(["index", "search"]),
+  operation: Schema.Literals(["insert", "insertMany", "search", "get"]),
   cause: Schema.Defect(),
 }) {}
 
@@ -114,23 +104,11 @@ export class TraceStore extends Context.Service<
       owner: Owner,
       ids: ReadonlyArray<EventId>,
     ) => Effect.Effect<ReadonlyArray<Trace>, TraceStoreError>;
-    /**
-     * Stored traces the content index hasn't confirmed, newest first, across all owners:
-     * at most `limit`, and only while their raw JSON totals at most `maxBytes`, except
-     * that the newest one is always returned.
-     */
-    readonly unindexed: (
-      limit: number,
-      maxBytes: number,
-    ) => Effect.Effect<ReadonlyArray<Trace>, TraceStoreError>;
-    /** Records that the content index holds this trace. Repeating it is harmless. */
-    readonly markIndexed: (owner: Owner, id: EventId) => Effect.Effect<void, TraceStoreError>;
   }
 >()("traces/TraceStore") {
   /** In-memory adapter for application tests. Mirrors D1's ordering and case-insensitive LIKE. */
   static readonly memory = Layer.sync(TraceStore, () => {
     const events = new Map<string, Trace>();
-    const indexed = new Set<string>();
     return {
       insert: (trace) =>
         Effect.sync(() => {
@@ -171,106 +149,6 @@ export class TraceStore extends Context.Service<
             return trace ? [trace] : [];
           }),
         ),
-      unindexed: (limit, maxBytes) =>
-        Effect.sync(() => {
-          const pending = [...events.entries()]
-            .filter(([key]) => !indexed.has(key))
-            .map(([, trace]) => trace)
-            .sort(newestFirst)
-            .slice(0, limit);
-          let running = 0;
-          return pending.filter((trace, index) => {
-            running += new TextEncoder().encode(JSON.stringify(trace.raw)).length;
-            return index === 0 || running <= maxBytes;
-          });
-        }),
-      markIndexed: (owner, id) =>
-        Effect.sync(() => {
-          const key = traceKey(owner, id);
-          if (events.has(key)) indexed.add(key);
-        }),
-    };
-  });
-}
-
-/**
- * Plain-text projection of a trace for content search: the envelope, then one
- * `path: value` line per scalar in the raw payload, with strings unescaped so
- * prompts, commands, and file contents read as written.
- */
-export const searchText = (trace: Trace): string => {
-  const lines = [
-    `source: ${trace.source}`,
-    `session: ${trace.sessionId}`,
-    `event: ${trace.event}`,
-    `tool: ${trace.summary}`,
-  ];
-  const visit = (value: unknown, path: string): void => {
-    if (Array.isArray(value)) {
-      value.forEach((item, index) => visit(item, `${path}[${index}]`));
-    } else if (typeof value === "object" && value !== null) {
-      for (const [key, item] of Object.entries(value)) visit(item, path ? `${path}.${key}` : key);
-    } else if (value !== null) {
-      lines.push(`${path || "raw"}: ${String(value)}`);
-    }
-  };
-  visit(trace.raw, "");
-  return lines.join("\n");
-};
-
-const searchTerms = (query: SearchQuery) =>
-  query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((term) => term.length > 0);
-
-/** Full-text index over trace contents. D1 stays the source of truth; this holds a derived copy. */
-export class TraceIndex extends Context.Service<
-  TraceIndex,
-  {
-    /** Upserts the trace's {@link searchText}, keyed by `(owner, id)`, so repeats are idempotent. */
-    readonly index: (trace: Trace) => Effect.Effect<void, TraceIndexError>;
-    /**
-     * IDs of the owner's traces whose text contains every query term, best match
-     * first, at most {@link MAX_CONTENT_RESULTS}.
-     */
-    readonly search: (
-      owner: Owner,
-      query: SearchQuery,
-    ) => Effect.Effect<ReadonlyArray<EventId>, TraceIndexError>;
-  }
->()("traces/TraceIndex") {
-  /**
-   * In-memory adapter for application tests. Like AI Search's trigram keyword
-   * index, every term must appear as a case-insensitive substring. Ranks by
-   * total term occurrences, then newest first.
-   */
-  static readonly memory = Layer.sync(TraceIndex, () => {
-    const documents = new Map<string, { trace: Trace; text: string }>();
-    return {
-      index: (trace) =>
-        Effect.sync(() => {
-          documents.set(traceKey(trace.owner, trace.id), {
-            trace,
-            text: searchText(trace).toLowerCase(),
-          });
-        }),
-      search: (owner, query) =>
-        Effect.sync(() => {
-          const terms = searchTerms(query);
-          return [...documents.values()]
-            .filter(
-              ({ trace, text }) =>
-                trace.owner === owner && terms.every((term) => text.includes(term)),
-            )
-            .map(({ trace, text }) => ({
-              trace,
-              hits: terms.reduce((total, term) => total + text.split(term).length - 1, 0),
-            }))
-            .sort((a, b) => b.hits - a.hits || newestFirst(a.trace, b.trace))
-            .slice(0, MAX_CONTENT_RESULTS)
-            .map(({ trace }) => trace.id);
-        }),
     };
   });
 }
@@ -299,26 +177,10 @@ export const authorize = Effect.fn("Traces.authorize")(function* () {
   return yield* identity.owner;
 });
 
-// Adapter causes are driver and service messages, not payloads.
-const logIndexFailure = (error: TraceIndexError | TraceStoreError) =>
-  Effect.logWarning("Trace indexing deferred to the scheduled sweep", error.cause).pipe(
-    Effect.annotateLogs({ "traces.operation": error.operation }),
-  );
-
-/** Uploads one stored trace's text, then records it so the sweep skips it. */
-const indexStoredTrace = Effect.fn("Traces.index")(function* (trace: Trace) {
-  const index = yield* TraceIndex;
-  const store = yield* TraceStore;
-  yield* index.index(trace);
-  yield* store.markIndexed(trace.owner, trace.id);
-});
-
 /**
  * Authorizes before reading the body, so unidentified callers never cause a parse.
- * D1 is the source of truth: once the insert succeeds the submission succeeds. A new
- * trace is indexed immediately when possible; on failure it stays unindexed in D1 and
- * {@link indexPendingTraces} retries it. Span attributes carry only the source and
- * outcome, never payload fields.
+ * Once the D1 insert succeeds the submission succeeds. Span attributes carry only the
+ * source and outcome, never payload fields.
  */
 export const submitTrace = Effect.fn("Traces.submit")(function* (
   body: Effect.Effect<unknown, InvalidTraceEvent>,
@@ -334,16 +196,9 @@ export const submitTrace = Effect.fn("Traces.submit")(function* (
   const store = yield* TraceStore;
   const trace = normalize(owner, input);
   const inserted = yield* store.insert(trace);
-  const indexed = inserted
-    ? yield* indexStoredTrace(trace).pipe(
-        Effect.as(true),
-        Effect.catch((error) => logIndexFailure(error).pipe(Effect.as(false))),
-      )
-    : false;
   yield* Effect.annotateCurrentSpan({
     "traces.source": input.source,
     "traces.inserted": inserted,
-    "traces.indexed": indexed,
   });
   return inserted;
 });
@@ -358,47 +213,4 @@ export const searchTraces = Effect.fn("Traces.search")(function* (query: unknown
   const traces = yield* store.search(owner, decoded);
   yield* Effect.annotateCurrentSpan("traces.results", traces.length);
   return traces;
-});
-
-/**
- * Full-text search over the owner's trace contents, best match first. The index
- * filters by owner, and the stored traces are then read back through the owner's
- * D1 scope, so a hit from another owner can never be returned. Hits whose trace is
- * missing from D1 are dropped. The query stays off the span.
- */
-export const searchTraceContents = Effect.fn("Traces.searchContents")(function* (query: unknown) {
-  const owner = yield* authorize();
-  const decoded = yield* Schema.decodeUnknownEffect(SearchQuery)(query).pipe(
-    Effect.mapError(() => new InvalidSearchQuery()),
-  );
-  const index = yield* TraceIndex;
-  const ids = yield* index.search(owner, decoded);
-  const store = yield* TraceStore;
-  const traces = ids.length === 0 ? [] : yield* store.get(owner, ids);
-  yield* Effect.annotateCurrentSpan("traces.results", traces.length);
-  return traces;
-});
-
-/**
- * Scheduled sweep: indexes up to {@link INDEX_BATCH_SIZE} stored traces the content
- * index hasn't confirmed, newest first. It backfills traces stored before content
- * search existed and retries failed uploads. Runs may overlap or repeat safely,
- * because uploads upsert by `(owner, id)`. One failing trace doesn't stop the rest.
- */
-export const indexPendingTraces = Effect.fn("Traces.indexPending")(function* () {
-  const store = yield* TraceStore;
-  const pending = yield* store.unindexed(INDEX_BATCH_SIZE, INDEX_BATCH_BYTES);
-  const outcomes = yield* Effect.forEach(
-    pending,
-    (trace) =>
-      indexStoredTrace(trace).pipe(
-        Effect.as(true),
-        Effect.catch((error) => logIndexFailure(error).pipe(Effect.as(false))),
-      ),
-    { concurrency: 8 },
-  );
-  const indexed = outcomes.filter(Boolean).length;
-  const failed = outcomes.length - indexed;
-  yield* Effect.annotateCurrentSpan({ "traces.indexed": indexed, "traces.failed": failed });
-  return { indexed, failed };
 });

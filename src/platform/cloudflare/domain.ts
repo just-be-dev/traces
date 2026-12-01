@@ -22,7 +22,7 @@ const zoneName = publicDomain
  * Any route that reads the owner's data must be listed, or on the public domain it
  * arrives through the Website without an Access identity and answers 401.
  */
-export const accessPaths = ["/mcp*", "/api/events*", "/api/search*", "/.well-known/*"];
+export const accessPaths = ["/mcp*", "/api/events*", "/.well-known/*"];
 
 export const apiRoutes: Array<Cloudflare.WorkerRouteConfig> | undefined =
   publicDomain && zoneName

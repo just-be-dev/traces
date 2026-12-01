@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { apiRoutes } from "../api.ts";
 import { SessionStore, UploaderStore } from "../ingest.ts";
 import { AppInfo } from "../service.ts";
-import { Identity, Owner, TraceIndex, TraceStore } from "../traces.ts";
+import { Identity, Owner, TraceStore } from "../traces.ts";
 import { Showcase, TimeZone, UsageStore } from "../usage.ts";
 import { InstallAddress } from "./guide.ts";
 
@@ -31,7 +31,6 @@ const runtime = ManagedRuntime.make(
     }),
     Layer.succeed(Identity, { owner: Effect.succeed(Owner.make("owner")) }),
     TraceStore.memory,
-    TraceIndex.memory,
     UploaderStore.memory,
     SessionStore.memory,
     UsageStore.memory,

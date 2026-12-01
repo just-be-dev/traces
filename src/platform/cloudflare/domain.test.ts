@@ -3,7 +3,7 @@ import { accessPaths } from "./domain.ts";
 
 // Routes whose handlers call `authorize()`. On the public domain each must reach the
 // API Worker directly, behind Access; through the Website it would carry no identity.
-const privateRoutes = ["/mcp", "/api/events", "/api/search"];
+const privateRoutes = ["/mcp", "/api/events"];
 
 const matches = (pattern: string, path: string) =>
   pattern.endsWith("*") ? path.startsWith(pattern.slice(0, -1)) : path === pattern;

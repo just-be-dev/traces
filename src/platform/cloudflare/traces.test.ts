@@ -90,8 +90,6 @@ test("D1 rejections become typed TraceStoreErrors for every operation", async ()
         store.insert(trace).pipe(Effect.flip),
         store.search(owner, query).pipe(Effect.flip),
         store.get(owner, [trace.id]).pipe(Effect.flip),
-        store.unindexed(5, 1_000_000).pipe(Effect.flip),
-        store.markIndexed(owner, trace.id).pipe(Effect.flip),
       ]);
     }).pipe(Effect.provide(layer)),
   );
@@ -99,8 +97,6 @@ test("D1 rejections become typed TraceStoreErrors for every operation", async ()
     ["TraceStoreError", "insert"],
     ["TraceStoreError", "search"],
     ["TraceStoreError", "get"],
-    ["TraceStoreError", "unindexed"],
-    ["TraceStoreError", "markIndexed"],
   ]);
 });
 
@@ -129,27 +125,6 @@ test("get is owner-scoped, restores the requested order, and skips the query for
   ]);
 });
 
-test("the sweep reads unindexed rows newest first and marks one owner's event", async () => {
-  const queries: Array<[string, Array<unknown>]> = [];
-  await Effect.runPromise(
-    Effect.gen(function* () {
-      const store = yield* TraceStore;
-      yield* store.unindexed(25, 1_000_000);
-      yield* store.markIndexed(owner, trace.id);
-    }).pipe(Effect.provide(storage(client({ rows: [] }, queries)))),
-  );
-  expect(queries[0]?.[0]).toContain(
-    "WHERE indexed_at IS NULL ORDER BY occurred_at DESC, id DESC LIMIT ?",
-  );
-  expect(queries[0]?.[1]).toEqual([25, 1_000_000]);
-  expect(queries.slice(1)).toEqual([
-    [
-      "UPDATE events SET indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE owner = ? AND id = ?",
-      ["owner", "event-1"],
-    ],
-  ]);
-});
-
 test("identity requires an Access context and maps every admitted request to the owner", async () => {
   const resolve = (access: { readonly aud: string } | undefined) =>
     Effect.runPromise(
@@ -167,7 +142,7 @@ test("identity requires an Access context and maps every admitted request to the
 // D1 is SQLite, so the real migrations and adapter queries run against bun:sqlite.
 // This checks SQL and migration syntax, not D1's network or consistency behavior.
 test("migrations apply and every adapter query runs against SQLite", async () => {
-  const { db, d1 } = await sqliteD1();
+  const { d1 } = await sqliteD1();
   const at = (id: string, time: string, who = owner) =>
     Schema.decodeSync(Trace)({ ...trace, owner: who, id, occurredAt: `2026-10-09T${time}Z` });
   const result = await Effect.runPromise(
@@ -183,14 +158,10 @@ test("migrations apply and every adapter query runs against SQLite", async () =>
         at("batch", "09:00:00"),
         at("batch", "09:30:00"),
       ]);
-      const before = yield* store.unindexed(10, 1_000_000);
-      yield* store.markIndexed(owner, EventId.make("new"));
-      yield* store.markIndexed(owner, EventId.make("theirs"));
       return {
         duplicate,
         batched,
-        before: before.map((found) => `${found.owner}/${found.id}`),
-        after: (yield* store.unindexed(10, 1_000_000)).map((found) => `${found.owner}/${found.id}`),
+        batch: (yield* store.get(owner, [EventId.make("batch")])).map((found) => found.occurredAt),
         got: (yield* store.get(
           owner,
           ["theirs", "old", "new"].map((id) => EventId.make(id)),
@@ -201,49 +172,7 @@ test("migrations apply and every adapter query runs against SQLite", async () =>
   expect(result).toEqual({
     duplicate: false,
     batched: 1,
-    before: ["other/theirs", "owner/new", "owner/old", "owner/batch"],
-    // Marking "theirs" as this owner touched nothing: the update is owner-scoped.
-    after: ["other/theirs", "owner/old", "owner/batch"],
+    batch: ["2026-10-09T09:00:00Z"],
     got: ["old", "new"],
-  });
-  const plan = db
-    .query(
-      "EXPLAIN QUERY PLAN SELECT id FROM events WHERE indexed_at IS NULL ORDER BY occurred_at DESC, id DESC LIMIT 25",
-    )
-    .all();
-  expect(JSON.stringify(plan)).toContain("events_unindexed");
-});
-
-test("the sweep's read stops at the byte budget but always returns the newest row", async () => {
-  const { d1 } = await sqliteD1();
-  const big = (id: string, time: string, size: number) =>
-    Schema.decodeSync(Trace)({
-      ...trace,
-      id,
-      occurredAt: `2026-10-09T${time}Z`,
-      raw: { text: "x".repeat(size) },
-    });
-  const read = await Effect.runPromise(
-    Effect.gen(function* () {
-      const store = yield* TraceStore;
-      yield* store.insertMany([
-        big("newest", "12:00:00", 600),
-        big("middle", "11:00:00", 300),
-        big("oldest", "10:00:00", 10),
-      ]);
-      const ids = (traces: ReadonlyArray<Trace>) => traces.map((found) => String(found.id));
-      return {
-        tight: ids(yield* store.unindexed(10, 100)),
-        two: ids(yield* store.unindexed(10, 930)),
-        all: ids(yield* store.unindexed(10, 10_000)),
-        limited: ids(yield* store.unindexed(2, 10_000)),
-      };
-    }).pipe(Effect.provide(storage(Effect.succeed(d1)))),
-  );
-  expect(read).toEqual({
-    tight: ["newest"],
-    two: ["newest", "middle"],
-    all: ["newest", "middle", "oldest"],
-    limited: ["newest", "middle"],
   });
 });
