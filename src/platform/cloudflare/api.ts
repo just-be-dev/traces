@@ -46,7 +46,7 @@ const oauthRedirectUris = [
  * only sign-in that proves membership), plus an optional service token for other noninteractive
  * clients. A plan-time lookup: it resolves during deploy, never in the running Worker.
  */
-const cloudflareLogin = Cloudflare.Access.getIdentityProvider({ type: "cloudflare" });
+const cloudflareLogin = Cloudflare.Access.IdentityProvider.lookup({ type: "cloudflare" });
 
 const Access = Cloudflare.Access.Application("TracesAccess", {
   type: "self_hosted",
